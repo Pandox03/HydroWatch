@@ -1,0 +1,176 @@
+# Dictionnaire de donnees HydroWatch - source de verite du catalogue de metadonnees.
+# `scripts/build_catalogue.py` le fusionne avec les schemas reels des tables Delta
+# pour produire docs/catalogue_metadonnees.md.
+
+owner: Equipe HydroWatch (Imad Guidouh, Zakaria Bejgana, Zini Ayoub)
+
+tables:
+  # ------------------------------------------------------------------ BRONZE
+  bronze/sensor_readings_batch:
+    layer: bronze
+    description: Historique SCADA brut (1 mesure/capteur/minute), tel que recu des exports Parquet.
+    source: Fichiers Parquet journaliers (chemin batch)
+    refresh: Recalcul complet a chaque execution du DAG (idempotent)
+    pii: false
+    retention: 2 ans
+  bronze/sensor_readings_stream:
+    layer: bronze
+    description: Messages Kafka bruts de la telemetrie temps reel, avec metadonnees Kafka (partition/offset) et charge utile d'origine.
+    source: Kafka topic hydro.sensors.raw (Spark Structured Streaming)
+    refresh: Continu (micro-batch 10 s, ecriture idempotente)
+    pii: false
+    retention: 2 ans
+  bronze/cdc_leak_events:
+    layer: bronze
+    description: Enveloppes Debezium brutes (before/after/op) des changements de la table MySQL leak_events.
+    source: Kafka topic hydro.hydro.leak_events (CDC MySQL via Debezium)
+    refresh: A chaque execution du DAG (union + dedup par offset)
+    pii: true
+    pii_note: Contient technician_name et intervention_address en clair - acces restreint a Bronze.
+    retention: 90 jours (minimisation)
+  bronze/ref_zones:
+    layer: bronze
+    description: Referentiel des zones de distribution (DMA) tel que recu.
+    source: CSV reference/zones.csv (export MySQL zones)
+    refresh: Recalcul complet
+    pii: false
+    retention: Duree de vie du reseau
+  bronze/ref_sensors:
+    layer: bronze
+    description: Referentiel des capteurs tel que recu.
+    source: CSV reference/sensors.csv
+    refresh: Recalcul complet
+    pii: false
+    retention: Duree de vie du reseau
+  bronze/ref_leak_events_batch:
+    layer: bronze
+    description: Chargement initial des fuites declarees (export CSV de la table MySQL).
+    source: CSV reference/leak_events.csv
+    refresh: Recalcul complet
+    pii: true
+    pii_note: Contient technician_name et intervention_address en clair.
+    retention: 90 jours (minimisation)
+  # ------------------------------------------------------------------ SILVER
+  silver/sensor_readings:
+    layer: silver
+    description: Mesures nettoyees, typees, dedupliquees ; batch et stream reconcilies (batch prioritaire).
+    source: Bronze batch + stream
+    refresh: DAG quotidien, apres validation Great Expectations
+    quality: Great Expectations (non-null, domaines, bornes physiques, unicite (sensor_id,event_ts), couverture)
+    pii: false
+    retention: 2 ans
+  silver/quarantine_sensor_readings:
+    layer: silver
+    description: Mesures rejetees (valeur nulle, code erreur -999, hors bornes physiques, capteur inconnu) avec motif.
+    source: Bronze batch + stream
+    refresh: DAG quotidien
+    pii: false
+    retention: 90 jours
+  silver/dim_zones:
+    layer: silver
+    description: Dimension zones de distribution (taille, age du reseau, pression nominale, debit moyen).
+    source: Bronze ref_zones
+    refresh: DAG quotidien
+    pii: false
+    retention: Duree de vie du reseau
+  silver/dim_sensors:
+    layer: silver
+    description: Dimension capteurs (type, unite, zone).
+    source: Bronze ref_sensors
+    refresh: DAG quotidien
+    pii: false
+    retention: Duree de vie du reseau
+  silver/leak_events:
+    layer: silver
+    description: Etat courant de chaque fuite declaree (CDC prioritaire sur le chargement initial). Technicien pseudonymise, adresse supprimee.
+    source: Bronze cdc_leak_events + ref_leak_events_batch
+    refresh: DAG quotidien
+    quality: Great Expectations (unicite, statuts, coherence temporelle, absence d'identifiants directs)
+    pii: pseudonymised
+    pii_note: technician_id = SHA-256(sel + nom) tronque ; aucun nom ni adresse.
+    retention: 5 ans (historique d'incidents d'exploitation)
+  # ------------------------------------------------------------------ GOLD
+  gold/zone_hourly:
+    layer: gold
+    description: Vue fusionnee batch + speed, 1 ligne par zone et par heure (debits, pressions, temperature, part de chaque source).
+    source: Silver sensor_readings
+    refresh: DAG quotidien
+    pii: false
+    retention: 2 ans
+  gold/leak_labels:
+    layer: gold
+    description: Verite terrain - une fuite declaree chevauche-t-elle l'heure ? (etiquette ML)
+    source: Silver zone_hourly x leak_events
+    refresh: DAG quotidien
+    pii: false
+    retention: 2 ans
+  gold/cube_nrw:
+    layer: gold
+    description: Cube analytique Spark SQL (CUBE district x zone x jour) - volumes, eau non facturee (NRW), pression, heures de fuite.
+    source: gold/zone_hourly, gold/leak_labels
+    refresh: DAG quotidien
+    pii: false
+    retention: 2 ans
+  gold/features_leak:
+    layer: gold
+    description: Features de detection de fuites (ecarts au profil normal, derives, moyennes glissantes) + etiquette.
+    source: gold/zone_hourly, gold/leak_labels, silver/dim_zones
+    refresh: DAG quotidien
+    pii: false
+    retention: 2 ans
+  gold/features_demand:
+    layer: gold
+    description: Features de prevision de demande H+1 (retards 1/2/3/24/168 h, moyenne 24 h, saisonnalite, temperature).
+    source: gold/zone_hourly, silver/dim_zones
+    refresh: DAG quotidien
+    pii: false
+    retention: 2 ans
+  gold/leak_scores:
+    layer: gold
+    description: Probabilite de fuite par zone et par heure (MLlib) avec indicateur d'ensemble train/val/test.
+    source: gold/features_leak + modele MLlib
+    refresh: DAG quotidien (apres entrainement)
+    pii: false
+    retention: 1 an
+  gold/demand_forecast:
+    layer: gold
+    description: Previsions de demande H+1 par zone vs valeurs reelles (MLlib).
+    source: gold/features_demand + modele MLlib
+    refresh: DAG quotidien (apres entrainement)
+    pii: false
+    retention: 1 an
+  gold/rt_zone_metrics:
+    layer: gold
+    description: Vue temps reel (fenetres 5 min par zone) avec alertes ; la derniere ligne par (zone, fenetre) fait foi.
+    source: Kafka via Spark Structured Streaming (speed layer)
+    refresh: Continu (10 s)
+    pii: false
+    retention: 30 jours
+
+columns:
+  zone_id: Identifiant de la zone de distribution (DMA), ex. Z05.
+  sensor_id: Identifiant du capteur, ex. Z05-FIN.
+  sensor_type: FLOW_IN (debit d'entree), BILLED_FLOW (agregat compteurs abonnes), PRESSURE, LEVEL (reservoir), TEMPERATURE.
+  event_id: Identifiant du message = sensor_id|epoch_seconds.
+  event_ts: Horodatage de la mesure (UTC).
+  event_date: Date de la mesure (partition).
+  hour_ts: Heure (UTC) de l'agregat.
+  value: Valeur mesuree, dans l'unite du capteur.
+  unit: Unite (m3/h, bar, pct, degC).
+  _source: Origine de la ligne (batch_scada, stream_kafka, cdc_debezium_mysql).
+  _ingestion_ts: Horodatage d'ingestion dans la plateforme.
+  reject_reason: Motif de rejet en quarantaine (NULL_VALUE, SENSOR_ERROR_CODE, FLOW_OUT_OF_RANGE, PRESSURE_OUT_OF_RANGE, ...).
+  flow_in_med_m3h: Mediane horaire du debit d'entree (robuste aux pics).
+  billed_m3h: Debit facture moyen (agregat compteurs intelligents).
+  nrw_pct: Eau non facturee (Non-Revenue Water) en %.
+  nrw_ratio: (debit entree - debit facture) / debit entree.
+  pressure_avg_bar: Pression moyenne (bar).
+  pressure_min_bar: Pression minimale (bar).
+  label_leak: 1 si une fuite declaree est active sur la zone pendant l'heure (verite terrain).
+  prob_leak: Probabilite de fuite predite par le modele.
+  technician_id: Pseudonyme du technicien (SHA-256 sale, tronque).
+  leak_id: Identifiant de la fuite.
+  status: OPEN ou REPAIRED.
+  y_pred_m3h: Demande facturee prevue pour l'heure suivante (m3/h).
+  alert_level: OK, WARNING ou CRITICAL.
+  alert_type: NONE, LEAK_SUSPECTED ou LOW_PRESSURE.

@@ -1,0 +1,10 @@
+.env
+data/
+data_test/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.log
+build_jobs.log
+.ipynb_checkpoints/

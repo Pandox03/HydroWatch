@@ -1,0 +1,6 @@
+FROM python:3.11-slim
+RUN pip install --no-cache-dir streamlit==1.40.2 pandas==2.1.4 numpy==1.26.4 pyarrow==17.0.0 \
+    deltalake==0.22.3 pymysql==1.1.1 cryptography==43.0.3
+WORKDIR /app
+EXPOSE 8501
+CMD ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501", "--browser.gatherUsageStats=false"]
